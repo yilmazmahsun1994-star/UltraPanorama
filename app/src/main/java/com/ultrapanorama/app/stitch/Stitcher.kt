@@ -9,6 +9,7 @@ import org.opencv.core.MatOfKeyPoint
 import org.opencv.core.Rect
 import org.opencv.core.Scalar
 import org.opencv.core.Size
+import org.opencv.calib3d.Calib3d
 import org.opencv.features2d.BFMatcher
 import org.opencv.features2d.SIFT
 import org.opencv.imgproc.Imgproc
@@ -31,6 +32,9 @@ interface FrameSource {
     /** Length in pixels of the frame's longer side at full resolution. */
     fun longSide(index: Int): Int
 
+    /** Clockwise rotation applied to make the decoded photo upright, if known. */
+    fun orientationDegrees(index: Int): Int? = null
+
     /** Loads a frame as 8-bit BGR with its longer side at least [minLongSide], or at full size if it is smaller. */
     fun load(index: Int, minLongSide: Int): Mat
 }
@@ -41,6 +45,73 @@ class StitchException(message: String) : Exception(message)
 /** [image] is 8-bit BGR and owned by the caller. [skipped] lists the frames (from 0) that could not be placed. */
 class StitchResult(val image: Mat, val skipped: List<Int>, val fieldOfViewDegrees: Double)
 
+/** Camera2 lens calibration for a photo before its requested JPEG orientation is applied. */
+class LensCalibration(
+    val width: Int,
+    val height: Int,
+    val orientationDegrees: Int,
+    val fx: Double,
+    val fy: Double,
+    val cx: Double,
+    val cy: Double,
+    val skew: Double,
+    val coefficients: DoubleArray
+) {
+    init {
+        require(width > 0 && height > 0)
+        require(orientationDegrees in setOf(0, 90, 180, 270))
+        require(fx > 0 && fy > 0 && coefficients.size in setOf(4, 5, 8, 12, 14))
+        require(listOf(fx, fy, cx, cy, skew).all { it.isFinite() } && coefficients.all { it.isFinite() })
+    }
+
+    internal fun correct(image: Mat, photoOrientationDegrees: Int = orientationDegrees): Mat {
+        require(photoOrientationDegrees in setOf(0, 90, 180, 270))
+        val raw = when (photoOrientationDegrees) {
+            90 -> Mat().also { Core.rotate(image, it, Core.ROTATE_90_COUNTERCLOCKWISE) }
+            180 -> Mat().also { Core.rotate(image, it, Core.ROTATE_180) }
+            270 -> Mat().also { Core.rotate(image, it, Core.ROTATE_90_CLOCKWISE) }
+            else -> image
+        }
+        val scaleX = raw.cols().toDouble() / width
+        val scaleY = raw.rows().toDouble() / height
+        val correctedRaw = Mat()
+        val camera = Mat.eye(3, 3, CvType.CV_64F)
+        val distortion = Mat(1, coefficients.size, CvType.CV_64F)
+        val identity = Mat.eye(3, 3, CvType.CV_64F)
+        val mapX = Mat()
+        val mapY = Mat()
+        try {
+            camera.put(
+                0, 0,
+                fx * scaleX, skew * scaleX, cx * scaleX,
+                0.0, fy * scaleY, cy * scaleY,
+                0.0, 0.0, 1.0
+            )
+            distortion.put(0, 0, *coefficients)
+            val size = Size(raw.cols().toDouble(), raw.rows().toDouble())
+            val outputCamera = Calib3d.getOptimalNewCameraMatrix(camera, distortion, size, 0.0, size)
+            try {
+                Calib3d.initUndistortRectifyMap(camera, distortion, identity, outputCamera, size, CvType.CV_32FC1, mapX, mapY)
+                Imgproc.remap(raw, correctedRaw, mapX, mapY, Imgproc.INTER_CUBIC, Core.BORDER_REFLECT_101)
+            } finally {
+                outputCamera.release()
+            }
+        } catch (e: Throwable) {
+            correctedRaw.release()
+            throw e
+        } finally {
+            camera.release(); distortion.release(); identity.release(); mapX.release(); mapY.release()
+            if (raw !== image) raw.release()
+        }
+        return when (photoOrientationDegrees) {
+            90 -> Mat().also { Core.rotate(correctedRaw, it, Core.ROTATE_90_CLOCKWISE); correctedRaw.release() }
+            180 -> Mat().also { Core.rotate(correctedRaw, it, Core.ROTATE_180); correctedRaw.release() }
+            270 -> Mat().also { Core.rotate(correctedRaw, it, Core.ROTATE_90_COUNTERCLOCKWISE); correctedRaw.release() }
+            else -> correctedRaw
+        }
+    }
+}
+
 /**
  * Joins photos taken by turning on the spot into one cylindrical panorama.
  *
@@ -49,12 +120,14 @@ class StitchResult(val image: Mat, val skipped: List<Int>, val fieldOfViewDegree
  *
  * @param focalRatioHint focal length divided by the longer side of the photo, from the lens data, if known.
  * @param maxOutputPixels the panorama is scaled down if it would be larger than this.
+ * @param lensCalibration camera calibration used to correct lens distortion, if the camera provides it.
  */
 class Stitcher(
     private val source: FrameSource,
     private val focalRatioHint: Double?,
     private val maxOutputPixels: Long,
-    private val progress: (percent: Int, stage: String) -> Unit = { _, _ -> }
+    private val progress: (percent: Int, stage: String) -> Unit = { _, _ -> },
+    private val lensCalibration: LensCalibration? = null
 ) {
     /** A placed frame. [yaw] is not wrapped, so a sweep past 180 degrees keeps increasing. */
     private class Frame(val index: Int, val rotation: DoubleArray, val yaw: Double, val pitch: Double, val aspect: Double)
@@ -63,6 +136,8 @@ class Stitcher(
     private class View(val left: Double, val top: Double, val scale: Double, val width: Int, val height: Int)
 
     private class Features(val points: Array<DoubleArray>, val descriptors: Mat, val width: Int, val height: Int)
+
+    private class Layout(val view: View, val labels: Mat, val crop: Rect, val gains: List<Scalar>)
 
     fun stitch(): StitchResult {
         if (source.count < 2) throw StitchException("Birleştirmek için en az 2 kare gerekli.")
@@ -103,7 +178,17 @@ class Stitcher(
     // ---- Alignment ----
 
     private fun loadScaled(index: Int, longSide: Int): Mat {
-        val image = source.load(index, longSide)
+        var image = source.load(index, longSide)
+        lensCalibration?.let {
+            val corrected = try {
+                it.correct(image, source.orientationDegrees(index) ?: it.orientationDegrees)
+            } catch (e: Throwable) {
+                image.release()
+                throw e
+            }
+            image.release()
+            image = corrected
+        }
         val current = max(image.cols(), image.rows())
         if (current <= longSide * 1.05) return image
         val factor = longSide.toDouble() / current
@@ -261,7 +346,7 @@ class Stitcher(
             sin[x] = kotlin.math.sin(angle)
             cos[x] = kotlin.math.cos(angle)
             // On a sweep of a full circle or more, a frame may only appear at its own turn.
-            inFront[x] = abs(angle - frame.yaw) < PI / 2
+            inFront[x] = abs(wrap(angle - frame.yaw)) < PI / 2
         }
         val mapX = Mat(view.height, width, CvType.CV_32F)
         val mapY = Mat(view.height, width, CvType.CV_32F)
@@ -297,6 +382,7 @@ class Stitcher(
 
     /** The part of the cylinder the frames cover, at most one full turn. */
     private fun coverage(frames: List<Frame>, focal: Double, scale: Double): View {
+        val circular = coversFullCircle(frames, focal)
         var left = Double.MAX_VALUE
         var right = -Double.MAX_VALUE
         var top = Double.MAX_VALUE
@@ -318,7 +404,10 @@ class Stitcher(
                 top = min(top, height); bottom = max(bottom, height)
             }
         }
-        if (right - left > 2 * PI) {
+        if (circular) {
+            left = frames.first().yaw
+            right = left + 2 * PI
+        } else if (right - left > 2 * PI) {
             val middle = (left + right) / 2
             left = middle - PI
             right = middle + PI
@@ -326,10 +415,25 @@ class Stitcher(
         return View(left, top, scale, floor((right - left) * scale).toInt(), floor((bottom - top) * scale).toInt())
     }
 
+    /** A circular render is safe only when every angular gap is covered by its neighbouring photos. */
+    private fun coversFullCircle(frames: List<Frame>, focal: Double): Boolean {
+        if (frames.size < 3) return false
+        val intervals = frames.map { frame ->
+            val center = (frame.yaw % (2 * PI) + 2 * PI) % (2 * PI)
+            val halfWidth = 0.5 * min(1.0, 1 / frame.aspect) / focal
+            center to halfWidth
+        }.sortedBy { it.first }
+        return intervals.indices.all { i ->
+            val here = intervals[i]
+            val next = intervals[(i + 1) % intervals.size]
+            val gap = if (i + 1 < intervals.size) next.first - here.first else next.first + 2 * PI - here.first
+            gap <= here.second + next.second
+        }
+    }
+
     // ---- Exposure and seams ----
 
     /** [labels] holds, for each pixel of [view], 1 + the position of the frame to show there, or 0. */
-    private class Layout(val view: View, val labels: Mat, val crop: Rect, val gains: List<Scalar>)
 
     private fun planSeams(frames: List<Frame>, focal: Double): Layout {
         val view = coverage(frames, focal, focal * SEAM_SIZE)
@@ -347,8 +451,15 @@ class Stitcher(
                 small.release()
             }
             val gains = balanceExposure(images, masks)
-            val labels = findSeams(images, masks, gains, view.width, view.height)
-            val crop = largestFilledRectangle(labels, view.width, view.height)
+            val circular = coversFullCircle(frames, focal)
+            val circularFrame = if (circular) 0 else null
+            val edgeBand = if (circular) ceil(
+                0.5 * min(1.0, 1 / frames[0].aspect) / focal * view.scale
+            ).toInt().coerceAtLeast(1) else 0
+            val labels = findSeams(images, masks, gains, view.width, view.height, circularFrame, edgeBand)
+            val crop = if (circular) largestFullWidthRectangle(labels, view.width, view.height)
+                ?: largestFilledRectangle(labels, view.width, view.height)
+            else largestFilledRectangle(labels, view.width, view.height)
             if (crop.width < 32 || crop.height < 32) {
                 throw StitchException("Kareler dikey olarak çok kaymış. Telefonu aynı yükseklikte tutarak çevirin.")
             }
@@ -405,7 +516,10 @@ class Stitcher(
      * Adds the frames from left to right. In each overlap the seam runs from top to bottom through the pixels where both
      * photos look most alike, so that it goes around moving objects instead of through them.
      */
-    private fun findSeams(images: List<Mat>, masks: List<Mat>, gains: List<Scalar>, width: Int, height: Int): ByteArray {
+    private fun findSeams(
+        images: List<Mat>, masks: List<Mat>, gains: List<Scalar>, width: Int, height: Int,
+        circularFrame: Int?, edgeBand: Int
+    ): ByteArray {
         val labels = ByteArray(width * height)
         val shown = ByteArray(width * height * 3)
         val pixels = ByteArray(width * height * 3)
@@ -430,6 +544,15 @@ class Stitcher(
                 if (labels[i] == ZERO || seam == null || x >= seam[y]) {
                     labels[i] = (k + 1).toByte()
                     System.arraycopy(pixels, 3 * i, shown, 3 * i, 3)
+                }
+            }
+        }
+        if (circularFrame != null) {
+            masks[circularFrame].get(0, 0, valid)
+            val label = (circularFrame + 1).toByte()
+            for (y in 0 until height) for (x in 0 until width) {
+                if ((x < edgeBand || x >= width - edgeBand) && valid[y * width + x] != ZERO) {
+                    labels[y * width + x] = label
                 }
             }
         }
@@ -505,6 +628,23 @@ class Stitcher(
             }
         }
         return best
+    }
+
+    /** Longest full-width crop, preserving the shared camera seam at both ends of a 360° view. */
+    private fun largestFullWidthRectangle(labels: ByteArray, width: Int, height: Int): Rect? {
+        var bestTop = 0
+        var bestHeight = 0
+        var runTop = 0
+        var runHeight = 0
+        for (y in 0 until height) {
+            val full = (0 until width).all { labels[y * width + it] != ZERO }
+            if (full) {
+                if (runHeight == 0) runTop = y
+                runHeight++
+                if (runHeight > bestHeight) { bestTop = runTop; bestHeight = runHeight }
+            } else runHeight = 0
+        }
+        return if (bestHeight > 0) Rect(0, bestTop, width, bestHeight) else null
     }
 
     // ---- Full-resolution rendering ----

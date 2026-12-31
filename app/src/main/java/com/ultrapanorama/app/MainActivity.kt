@@ -40,6 +40,7 @@ import com.ultrapanorama.app.guide.CaptureGuide
 import com.ultrapanorama.app.guide.GuideView
 import com.ultrapanorama.app.guide.OrientationSensor
 import com.ultrapanorama.app.guide.Pose
+import com.ultrapanorama.app.stitch.LensCalibration
 import com.ultrapanorama.app.stitch.StitchException
 import com.ultrapanorama.app.stitch.Stitcher
 import org.opencv.android.OpenCVLoader
@@ -90,6 +91,9 @@ class MainActivity : Activity() {
     /** Focal length divided by the photo's longer side, or null if the camera does not tell. */
     private var focalRatio: Double? = null
 
+    /** Available only when Camera2 provides a calibration and supports uncorrected image output. */
+    private var lensCalibration: LensCalibration? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.statusBarColor = Color.rgb(16, 24, 32)
@@ -137,10 +141,16 @@ class MainActivity : Activity() {
         val photo = chosenSize ?: return
         val stream = previewSize ?: return
         val sensor = cameraManager.getCameraCharacteristics(cameraId ?: return).get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
-        val turned = jpegOrientation(sensor, displayRotation()) % 180 != 0
+        val orientation = jpegOrientation(sensor, displayRotation())
+        val turned = orientation % 180 != 0
         preview.setAspectRatio(if (turned) Size(stream.height, stream.width) else stream)
         val width = if (turned) photo.height else photo.width
         guide.focalRatio = (focalRatio ?: CaptureGuide.DEFAULT_FOCAL_RATIO) * maxOf(photo.width, photo.height) / width
+        if (frames.isEmpty()) {
+            lensCalibration = cameraCalibration(
+                cameraManager.getCameraCharacteristics(cameraId ?: return), photo, orientation
+            )
+        }
         guideView.refresh()
     }
 
@@ -287,6 +297,9 @@ class MainActivity : Activity() {
             chosenFormat = best.first
             chosenSize = best.second
             val size = chosenSize!!
+            val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+            val photoOrientation = jpegOrientation(sensorOrientation, displayRotation())
+            lensCalibration = cameraCalibration(chars, size, photoOrientation)
             val streamSize = choosePreviewSize(map.getOutputSizes(SurfaceHolder::class.java), size)
             previewSize = streamSize
             applyOrientation()
@@ -352,6 +365,9 @@ class MainActivity : Activity() {
                 addTarget(previewSurface)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                if (Build.VERSION.SDK_INT >= 28 && lensCalibration != null) {
+                    set(CaptureRequest.DISTORTION_CORRECTION_MODE, CaptureRequest.DISTORTION_CORRECTION_MODE_OFF)
+                }
             }
             previewRequest = request
             exposureLocked = false
@@ -385,6 +401,9 @@ class MainActivity : Activity() {
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                 set(CaptureRequest.CONTROL_AE_LOCK, exposureLocked)
                 set(CaptureRequest.CONTROL_AWB_LOCK, exposureLocked)
+                if (Build.VERSION.SDK_INT >= 28 && lensCalibration != null) {
+                    set(CaptureRequest.DISTORTION_CORRECTION_MODE, CaptureRequest.DISTORTION_CORRECTION_MODE_OFF)
+                }
                 val sensor = cameraManager.getCameraCharacteristics(cameraId!!).get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
                 set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation(sensor, displayRotation()))
             }
@@ -471,9 +490,9 @@ class MainActivity : Activity() {
             var uri: Uri? = null
             val message = try {
                 if (!OpenCVLoader.initLocal()) throw StitchException("Görüntü işleme kütüphanesi bu telefonda çalışmıyor.")
-                val result = Stitcher(source, hint, maxPixels) { percent, stage ->
+                val result = Stitcher(source, hint, maxPixels, { percent, stage ->
                     runOnUiThread { status.text = "%$percent • $stage" }
-                }.stitch()
+                }, lensCalibration).stitch()
                 try {
                     runOnUiThread { status.text = "%95 • Kaydediliyor" }
                     uri = savePanorama(this, result.image)
@@ -526,6 +545,31 @@ class MainActivity : Activity() {
             else -> 0
         }
         return (sensorOrientation - displayDegrees + 360) % 360
+    }
+
+    private fun cameraCalibration(chars: CameraCharacteristics, photo: Size, orientation: Int): LensCalibration? {
+        if (Build.VERSION.SDK_INT < 28) return null
+        val modes = chars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES).orEmpty()
+        if (CaptureRequest.DISTORTION_CORRECTION_MODE_OFF !in modes) return null
+        val intrinsics = chars.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION) ?: return null
+        val distortion = chars.get(CameraCharacteristics.LENS_DISTORTION) ?: return null
+        val pixels = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE) ?: return null
+        if (intrinsics.size < 5 || distortion.size !in setOf(4, 5, 8, 12, 14)) return null
+        if (intrinsics.take(5).any { !it.isFinite() } || intrinsics[0] <= 0f || intrinsics[1] <= 0f ||
+            distortion.any { !it.isFinite() } || pixels.width <= 0 || pixels.height <= 0
+        ) return null
+        if (distortion.all { it == 0f }) return null
+
+        // The camera crops the sensor to the output aspect ratio before scaling the photo.
+        val scale = maxOf(photo.width.toDouble() / pixels.width, photo.height.toDouble() / pixels.height)
+        val cropX = (pixels.width - photo.width / scale) / 2.0
+        val cropY = (pixels.height - photo.height / scale) / 2.0
+        return LensCalibration(
+            photo.width, photo.height, orientation,
+            intrinsics[0] * scale, intrinsics[1] * scale,
+            (intrinsics[2] - cropX) * scale, (intrinsics[3] - cropY) * scale,
+            intrinsics[4] * scale, distortion.map { it.toDouble() }.toDoubleArray()
+        )
     }
 
     private fun saveFrame(bytes: ByteArray) {

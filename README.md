@@ -31,17 +31,18 @@ Turn around the phone rather than around yourself where you can: nearby objects 
 | Automatic capture | Within 3° of the target, turning slower than 4° per second for 0.4 seconds. The first photo is always taken by hand. |
 | Matching | SIFT features, every photo against every other, so the order does not matter |
 | Alignment | Rotation-only camera model: RANSAC per pair, then a joint refinement of all angles and the focal length |
+| Lens distortion | Corrected from Camera2 calibration when the camera exposes it; other cameras keep their normal correction |
 | Horizon | Levelled from the way the camera turned |
 | Projection | Cylindrical |
 | Exposure | One gain per photo and colour channel |
-| Seams | The path of least difference through each overlap, which goes around people who moved |
+| Seams | The path of least difference through each overlap, which goes around people who moved; full circles use one shared source across the join |
 | Blending | Multi-band, 5 levels |
 | Memory | Rendered in vertical strips. Only the photos touching the current strip are in memory. |
 
 The code is in `app/src/main/java/com/ultrapanorama/app/stitch`. It uses OpenCV 4.9.0 but nothing from Android, so it also runs in tests on a computer.
 
 ## Limitations
-- One horizontal row of photos, up to a full circle. Vertical sweeps and several rows are not supported. A full circle is not made to join seamlessly end to end.
+- One horizontal row of photos, up to a full circle. Vertical sweeps and several rows are not supported. A seamless 360° join requires enough overlap between the first and last views.
 - Plain walls, clear sky and similar scenes may have too little detail to align.
 - The panorama is reduced in size if the phone is short of memory, and never exceeds 150 megapixels.
 - Keep the app open while it works; Android may stop it in the background.
@@ -62,13 +63,11 @@ To build from the command line instead (JDK 17 or later and the Android SDK are 
 
 On Windows, use `gradlew.bat assembleDebug`. The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
 
+Pushing a `v*` tag builds the installable debug-signed APK and publishes it as a GitHub Release asset. For example, tag `v0.5.0` produces `ultra-panorama-v0.5.0-debug.apk`.
+
 ## Tests
 ```
 ./gradlew testDebugUnitTest
 ```
 
-The tests photograph a made-up 360° scene from known angles, with tilt, exposure differences and noise, and compare the stitched result with the scene itself. The guidance is tested by following it around a full circle and stitching the photos it asked for.
-
-## Next steps
-- Correction of lens distortion
-- Joining the two ends of a full circle
+The tests photograph a made-up 360° scene from known angles, with tilt, exposure differences and noise, compare the stitched result with the scene itself, and check that a full-circle seam has no visible jump. The guidance is tested by following it around a full circle and stitching the photos it asked for.

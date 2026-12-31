@@ -28,6 +28,16 @@ import java.util.Locale
 class GalleryFrames(private val resolver: ContentResolver, private val uris: List<Uri>) : FrameSource {
     override val count get() = uris.size
 
+    override fun orientationDegrees(index: Int): Int? {
+        if (resolver.getType(uris[index]) != "image/jpeg") return null
+        return when (orientation(index)) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270
+            else -> 0
+        }
+    }
+
     override fun longSide(index: Int): Int {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         open(index).use { BitmapFactory.decodeStream(it, null, options) }

@@ -6,7 +6,9 @@ import org.junit.Assert.fail
 import org.junit.BeforeClass
 import org.junit.Test
 import org.opencv.core.Core
+import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.imgproc.Imgproc
 
 /** Stitches photos taken from a synthetic scene and compares the result with the scene itself. */
 class StitcherTest {
@@ -53,6 +55,22 @@ class StitcherTest {
         assertEquals(emptyList<Int>(), result.skipped)
         assertEquals(360.0, result.fieldOfViewDegrees, 2.0)
         assertMatchesScene("circle", scene, result.image, 3.0, 28.0)
+        val seam = meanColumnDifference(result.image, 0, result.image.cols() - 1)
+        val neighbour = (
+            meanColumnDifference(result.image, 0, 1) +
+                meanColumnDifference(result.image, result.image.cols() - 2, result.image.cols() - 1)
+            ) / 2
+        assertTrue("the 360° edges should meet without a visible jump ($seam vs $neighbour)", seam < neighbour * 2 + 2)
+    }
+
+    private fun meanColumnDifference(image: Mat, left: Int, right: Int): Double {
+        val a = image.col(left)
+        val b = image.col(right)
+        return try {
+            Core.norm(a, b, Core.NORM_L1) / (image.rows() * 3.0)
+        } finally {
+            a.release(); b.release()
+        }
     }
 
     @Test
@@ -85,6 +103,55 @@ class StitcherTest {
         val result = Stitcher(PhotoList(photos(scene, shots)), focalRatio * 0.95, Long.MAX_VALUE).stitch()
         assertEquals(emptyList<Int>(), result.skipped)
         assertMatchesScene("third", scene, result.image, 4.0, 27.0)
+    }
+
+    @Test
+    fun correctsCalibratedLensDistortionBeforeStitching() {
+        val scene = SyntheticScene(focalRatio * width, 11)
+        val shots = listOf(Shot(-44.0), Shot(-22.0), Shot(0.0), Shot(22.0), Shot(44.0))
+        val coefficient = 0.12
+        val distorted = photos(scene, shots).map { distort(it, coefficient) }
+        val calibration = LensCalibration(
+            width, height, 0, focalRatio * width, focalRatio * width,
+            (width - 1) / 2.0, (height - 1) / 2.0, 0.0,
+            doubleArrayOf(coefficient, 0.0, 0.0, 0.0, 0.0)
+        )
+        val result = Stitcher(PhotoList(distorted), focalRatio, Long.MAX_VALUE, lensCalibration = calibration).stitch()
+        assertEquals(emptyList<Int>(), result.skipped)
+        assertMatchesScene("lens correction", scene, result.image, 4.0, 27.0)
+    }
+
+    private fun distort(image: Mat, coefficient: Double): Mat {
+        val width = image.cols()
+        val height = image.rows()
+        val focal = focalRatio * width
+        val cx = (width - 1) / 2.0
+        val cy = (height - 1) / 2.0
+        val mapX = Mat(height, width, CvType.CV_32F)
+        val mapY = Mat(height, width, CvType.CV_32F)
+        val rowX = FloatArray(width)
+        val rowY = FloatArray(width)
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                val xd = (x - cx) / focal
+                val yd = (y - cy) / focal
+                var xu = xd
+                var yu = yd
+                repeat(5) {
+                    val radial = 1 + coefficient * (xu * xu + yu * yu)
+                    xu = xd / radial
+                    yu = yd / radial
+                }
+                rowX[x] = (cx + xu * focal).toFloat()
+                rowY[x] = (cy + yu * focal).toFloat()
+            }
+            mapX.put(y, 0, rowX)
+            mapY.put(y, 0, rowY)
+        }
+        val result = Mat()
+        Imgproc.remap(image, result, mapX, mapY, Imgproc.INTER_CUBIC, Core.BORDER_REFLECT_101)
+        mapX.release(); mapY.release(); image.release()
+        return result
     }
 
     @Test
