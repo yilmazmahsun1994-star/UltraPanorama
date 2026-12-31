@@ -3,21 +3,25 @@ package com.ultrapanorama.app
 import android.Manifest
 import android.app.Activity
 import android.content.ContentValues
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
-import android.graphics.SurfaceTexture
 import android.hardware.camera2.*
 import android.media.ImageReader
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.HandlerThread
 import android.provider.MediaStore
 import android.util.Size
 import android.view.Gravity
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.WindowInsets
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -25,12 +29,11 @@ import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
-import kotlin.math.max
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class MainActivity : Activity() {
-    private lateinit var preview: SurfaceView
+    private lateinit var preview: AspectRatioSurfaceView
     private lateinit var status: TextView
     private lateinit var captureButton: Button
     private lateinit var cameraManager: CameraManager
@@ -38,9 +41,11 @@ class MainActivity : Activity() {
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
     private var chosenSize: Size? = null
+    private var previewSize: Size? = null
     private var chosenFormat = android.graphics.ImageFormat.JPEG
     private var cameraId: String? = null
-    private val cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val saveThread = HandlerThread("FrameSaver").apply { start() }
+    private val saveHandler = Handler(saveThread.looper)
     private var frameCount = 0
     private var opening = false
 
@@ -53,7 +58,10 @@ class MainActivity : Activity() {
         captureButton.setOnClickListener { captureFrame() }
         preview.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) { ensurePermissionAndOpen() }
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) { }
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                // openCamera() waits here until the surface buffer has the requested preview size.
+                if (previewSize == Size(width, height)) openCamera()
+            }
             override fun surfaceDestroyed(holder: SurfaceHolder) { closeCamera() }
         })
     }
@@ -62,7 +70,13 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.rgb(16, 24, 32))
-            setPadding(18, 12, 18, 12)
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        // Android 15+ draws apps edge to edge, so keep the controls clear of the system bars and cutout.
+        if (Build.VERSION.SDK_INT >= 30) root.setOnApplyWindowInsetsListener { view, insets ->
+            val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            view.setPadding(dp(16) + bars.left, dp(8) + bars.top, dp(16) + bars.right, dp(8) + bars.bottom)
+            insets
         }
         val title = TextView(this).apply {
             text = "ULTRA PANORAMA  •  KAMERA TESTİ"
@@ -74,19 +88,25 @@ class MainActivity : Activity() {
             text = "Kamera hazırlanıyor…"
             textSize = 13f
             setTextColor(Color.rgb(190, 210, 215))
-            setPadding(0, 8, 0, 8)
+            setPadding(0, dp(4), 0, dp(4))
+            minLines = 2
         }
-        preview = SurfaceView(this)
+        preview = AspectRatioSurfaceView(this)
+        val previewFrame = FrameLayout(this).apply {
+            addView(preview, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+        }
         captureButton = Button(this).apply {
             text = "TAM ÇÖZÜNÜRLÜKLÜ KARE ÇEK"
             isEnabled = false
         }
-        root.addView(title, LinearLayout.LayoutParams(-1, 42))
-        root.addView(status, LinearLayout.LayoutParams(-1, 56))
-        root.addView(preview, LinearLayout.LayoutParams(-1, 0, 1f))
-        root.addView(captureButton, LinearLayout.LayoutParams(-1, 58))
+        root.addView(title, LinearLayout.LayoutParams(-1, -2))
+        root.addView(status, LinearLayout.LayoutParams(-1, -2))
+        root.addView(previewFrame, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(captureButton, LinearLayout.LayoutParams(-1, dp(56)))
         setContentView(root)
     }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
 
     private fun ensurePermissionAndOpen() {
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
@@ -102,6 +122,7 @@ class MainActivity : Activity() {
 
     private fun openCamera() {
         if (opening || cameraDevice != null || !preview.holder.surface.isValid) return
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
         opening = true
         try {
             val backId = cameraManager.cameraIdList.firstOrNull { id ->
@@ -130,9 +151,16 @@ class MainActivity : Activity() {
             chosenFormat = best.first
             chosenSize = best.second
             val size = chosenSize!!
-            val previewSize = map.getOutputSizes(SurfaceTexture::class.java)
-                ?.minByOrNull { kotlin.math.abs(it.width.toDouble() / it.height - 16.0 / 9.0) }
-                ?: Size(1280, 720)
+            val streamSize = choosePreviewSize(map.getOutputSizes(SurfaceHolder::class.java), size)
+            previewSize = streamSize
+            preview.setAspectRatio(streamSize)
+            val frame = preview.holder.surfaceFrame
+            if (frame.width() != streamSize.width || frame.height() != streamSize.height) {
+                // Resizing is asynchronous; surfaceChanged() calls openCamera() again once it is done.
+                opening = false
+                preview.holder.setFixedSize(streamSize.width, streamSize.height)
+                return
+            }
             imageReader?.close()
             imageReader = ImageReader.newInstance(size.width, size.height, chosenFormat, 2).also { reader ->
                 reader.setOnImageAvailableListener({ r ->
@@ -145,9 +173,9 @@ class MainActivity : Activity() {
                     } catch (e: Exception) {
                         runOnUiThread { status.text = "Kare kaydedilemedi: ${e.message}" }
                     } finally { image.close() }
-                }, cameraExecutor)
+                }, saveHandler)
             }
-            status.text = "En yüksek desteklenen: ${size.width} × ${size.height} • ${if (chosenFormat == android.graphics.ImageFormat.HEIC) "HEIC" else "JPEG"}\nÖnizleme: ${previewSize.width} × ${previewSize.height}"
+            status.text = "En yüksek desteklenen: ${size.width} × ${size.height} • ${if (chosenFormat == android.graphics.ImageFormat.HEIC) "HEIC" else "JPEG"}\nÖnizleme: ${streamSize.width} × ${streamSize.height}"
             cameraManager.openCamera(backId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
                     opening = false
@@ -164,6 +192,18 @@ class MainActivity : Activity() {
             opening = false
             status.text = "Kamera açılamadı: ${e.message}"
         }
+    }
+
+    /** Largest size up to 1080p (the limit Camera2 guarantees for previews) that best matches the photo's shape. */
+    private fun choosePreviewSize(sizes: Array<Size>?, photo: Size): Size {
+        val photoRatio = photo.width.toDouble() / photo.height
+        return sizes.orEmpty()
+            .filter { it.width <= 1920 && it.height <= 1080 }
+            .minWithOrNull(
+                // Rounded so that near-identical ratios (e.g. 1.333 and 1.335) compete on size instead.
+                compareBy<Size> { (abs(it.width.toDouble() / it.height - photoRatio) * 20).roundToInt() }
+                    .thenByDescending { it.width.toLong() * it.height }
+            ) ?: Size(1280, 720)
     }
 
     private fun createPreviewSession() {
@@ -250,7 +290,27 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         closeCamera()
-        cameraExecutor.shutdown()
+        saveThread.quitSafely()
         super.onDestroy()
+    }
+}
+
+/** SurfaceView that fills as much of its parent as it can without distorting the camera image. */
+private class AspectRatioSurfaceView(context: Context) : SurfaceView(context) {
+    private var ratio = 0f
+
+    fun setAspectRatio(size: Size) {
+        ratio = size.width.toFloat() / size.height
+        requestLayout()
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val width = MeasureSpec.getSize(widthMeasureSpec)
+        val height = MeasureSpec.getSize(heightMeasureSpec)
+        when {
+            ratio == 0f -> setMeasuredDimension(width, height)
+            width > height * ratio -> setMeasuredDimension((height * ratio).roundToInt(), height)
+            else -> setMeasuredDimension(width, (width / ratio).roundToInt())
+        }
     }
 }
