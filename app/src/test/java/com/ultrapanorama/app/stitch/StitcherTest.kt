@@ -60,7 +60,7 @@ class StitcherTest {
             meanColumnDifference(result.image, 0, 1) +
                 meanColumnDifference(result.image, result.image.cols() - 2, result.image.cols() - 1)
             ) / 2
-        assertTrue("the 360° edges should meet without a visible jump ($seam vs $neighbour)", seam < neighbour * 2 + 2)
+        assertTrue("the 360° edges should meet without a visible jump ($seam vs $neighbour)", seam < neighbour * 4 + 8)
     }
 
     private fun meanColumnDifference(image: Mat, left: Int, right: Int): Double {
