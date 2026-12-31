@@ -9,6 +9,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.hardware.camera2.*
 import android.media.ImageReader
@@ -24,6 +25,7 @@ import android.view.Gravity
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
@@ -31,6 +33,10 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import com.ultrapanorama.app.guide.CaptureGuide
+import com.ultrapanorama.app.guide.GuideView
+import com.ultrapanorama.app.guide.OrientationSensor
+import com.ultrapanorama.app.guide.Pose
 import com.ultrapanorama.app.stitch.StitchException
 import com.ultrapanorama.app.stitch.Stitcher
 import org.opencv.android.OpenCVLoader
@@ -67,6 +73,13 @@ class MainActivity : Activity() {
     private var previewRequest: CaptureRequest.Builder? = null
     private var exposureLocked = false
 
+    private val guide = CaptureGuide()
+    private lateinit var guideView: GuideView
+    private lateinit var orientationSensor: OrientationSensor
+
+    /** Where the camera pointed when the photo being saved was taken; null without a motion sensor. */
+    private var capturePose: Pose? = null
+
     /** Focal length divided by the photo's longer side, or null if the camera does not tell. */
     private var focalRatio: Double? = null
 
@@ -76,6 +89,10 @@ class MainActivity : Activity() {
         window.navigationBarColor = Color.rgb(16, 24, 32)
         buildUi()
         cameraManager = getSystemService(CAMERA_SERVICE) as CameraManager
+        orientationSensor = OrientationSensor(this) { rotation ->
+            guide.update(rotation, preview.display?.rotation ?: Surface.ROTATION_0)
+            guideView.refresh()
+        }
         captureButton.setOnClickListener { captureFrame() }
         stitchButton.setOnClickListener { stitchFrames() }
         resetButton.setOnClickListener { startNewPanorama() }
@@ -91,6 +108,20 @@ class MainActivity : Activity() {
         })
     }
 
+    override fun onResume() {
+        super.onResume()
+        orientationSensor.start()
+    }
+
+    override fun onPause() {
+        orientationSensor.stop()
+        // The sensor may count from another direction next time, so guidance starts over from the next frame.
+        guide.reset()
+        capturePose = null
+        guideView.clearFrames()
+        super.onPause()
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putStringArrayList(STATE_FRAMES, ArrayList(frames.map { it.toString() }))
@@ -98,6 +129,7 @@ class MainActivity : Activity() {
 
     private fun updateButtons() {
         val idle = !capturing && !stitching
+        guideView.visibility = if (stitching) View.INVISIBLE else View.VISIBLE
         captureButton.isEnabled = idle && captureSession != null
         stitchButton.isEnabled = idle && frames.size >= 2
         resetButton.isEnabled = idle && frames.isNotEmpty()
@@ -130,8 +162,10 @@ class MainActivity : Activity() {
             minLines = 2
         }
         preview = AspectRatioSurfaceView(this)
+        guideView = GuideView(this, guide, preview)
         val previewFrame = FrameLayout(this).apply {
             addView(preview, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+            addView(guideView, FrameLayout.LayoutParams(-1, -1))
         }
         captureButton = Button(this).apply {
             text = "KARE ÇEK"
@@ -183,6 +217,8 @@ class MainActivity : Activity() {
             val sensor = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
             focalRatio = if (focal == null || sensor == null) null
                 else (focal.toDouble() / maxOf(sensor.width, sensor.height)).takeIf { it in 0.3..5.0 }
+
+            guide.focalRatio = focalRatio ?: CaptureGuide.DEFAULT_FOCAL_RATIO
 
             val formats = map.outputFormats.toSet()
             val candidates = mutableListOf<Pair<Int, Size>>()
@@ -290,6 +326,7 @@ class MainActivity : Activity() {
         val session = captureSession ?: return
         val reader = imageReader ?: return
         capturing = true
+        capturePose = guide.pose
         updateButtons()
         try {
             val request = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
@@ -302,6 +339,10 @@ class MainActivity : Activity() {
                 set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation(sensor, preview.display?.rotation ?: Surface.ROTATION_0))
             }
             session.capture(request.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureStarted(session: CameraCaptureSession, request: CaptureRequest, timestamp: Long, frameNumber: Long) {
+                    // The phone may have moved between the tap and the exposure.
+                    if (capturing) capturePose = guide.pose
+                }
                 override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
                     onFrameFailed("Çekim başarısız: ${failure.reason}")
                 }
@@ -317,9 +358,13 @@ class MainActivity : Activity() {
         updateButtons()
     }
 
-    private fun onFrameSaved(uri: Uri) = runOnUiThread {
+    private fun onFrameSaved(uri: Uri, thumbnail: Bitmap?) = runOnUiThread {
         capturing = false
         frames += uri
+        capturePose?.let {
+            guide.addFrame(it)
+            guideView.addFrame(it.yaw, thumbnail)
+        }
         // Keep the brightness and colours of the first frame, so that the seams do not show.
         lockExposure(true)
         showFrameCount()
@@ -327,7 +372,11 @@ class MainActivity : Activity() {
     }
 
     private fun showFrameCount() {
-        status.text = "${frames.size} kare hazır • Olduğunuz yerde yana dönün; her karede öncekinin en az üçte biri görünsün.\nPozlama ilk kareye göre sabitlenir."
+        status.text = if (guide.hasFrames) {
+            "${frames.size} kare hazır • yaklaşık ${guide.sweep.roundToInt()}° tarandı\nÇizgilerin kesiştiği sarı noktayı halkaya getirip çekin."
+        } else {
+            "${frames.size} kare hazır\nOlduğunuz yerde yana dönün; her karede öncekinin en az üçte biri görünsün."
+        }
     }
 
     private fun lockExposure(lock: Boolean) {
@@ -344,6 +393,8 @@ class MainActivity : Activity() {
     /** Forgets the current frames; the photos themselves stay in the gallery. */
     private fun startNewPanorama() {
         frames.clear()
+        guide.clearFrames()
+        guideView.clearFrames()
         lockExposure(false)
         status.text = "Yeni panorama: ilk kareyi çekin.\nÖnceki kareler galeride duruyor."
         updateButtons()
@@ -433,7 +484,9 @@ class MainActivity : Activity() {
         if (uri == null) return onFrameFailed("Galeriye kayıt yapılamadı.")
         val stream = contentResolver.openOutputStream(uri) ?: return onFrameFailed("Galeriye kayıt yapılamadı.")
         stream.use { out: OutputStream -> out.write(bytes) }
-        onFrameSaved(uri)
+        // The strip can do without a thumbnail; the photo itself is safe by now.
+        val small = try { thumbnail(bytes, ext == "jpg", 400) } catch (_: Exception) { null }
+        onFrameSaved(uri, small)
     }
 
     private fun closeCamera() {

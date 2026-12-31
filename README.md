@@ -4,9 +4,19 @@ Takes full-resolution photos while you turn on the spot and joins them into one 
 
 ## Using it
 1. Hold the phone sideways and tap **KARE ÇEK**.
-2. Turn a little and tap again. At least a third of the previous photo should still be in view; half is safer. Either direction works.
+2. Turn left or right until the yellow dot, where the level and plumb lines cross, sits in the ring. When everything turns green, tap again. Repeat as far as you like, up to a full circle.
 3. Tap **BİRLEŞTİR**. The panorama is saved to `Pictures/UltraPanorama`, the single photos to `Pictures/UltraPanorama/Frames`.
 4. **YENİ** starts another panorama. The photos already taken stay in the gallery.
+
+### On-screen guidance
+| Element | Meaning |
+|---|---|
+| Hint at the top | What to do next, such as *Sağa dönün: 13°* |
+| Level and plumb lines | Fixed to the scene. They cross at the centre of the next photo, half a picture further on and at the height of the first. |
+| Strip at the bottom | Photos taken so far, at their true angles. The arrow shows where the camera points; it leaves the line if the phone is too high or too low. |
+| Red | Turned too far: less than a third of the last photo is still in view |
+
+Leaving the app restarts the guidance from the next photo, because the motion sensor may lose its zero direction. Phones without a gyroscope work without guidance; keep at least a third of the previous photo in view.
 
 Turn around the phone rather than around yourself where you can: nearby objects shift between photos when the lens moves, and no stitcher can fully hide that.
 
@@ -14,6 +24,7 @@ Turn around the phone rather than around yourself where you can: nearby objects 
 | Step | Method |
 |---|---|
 | Capture | Camera2, largest size offered across HEIC and JPEG (HEIC only if equally large). Exposure and white balance lock after the first photo. |
+| Guidance | Android's game rotation vector (gyroscope and accelerometer, no compass) and the lens's field of view |
 | Matching | SIFT features, every photo against every other, so the order does not matter |
 | Alignment | Rotation-only camera model: RANSAC per pair, then a joint refinement of all angles and the focal length |
 | Horizon | Levelled from the way the camera turned |
@@ -52,9 +63,8 @@ On Windows, use `gradlew.bat assembleDebug`. The APK is written to `app/build/ou
 ./gradlew testDebugUnitTest
 ```
 
-The tests photograph a made-up 360° scene from known angles, with tilt, exposure differences and noise, and compare the stitched result with the scene itself.
+The tests photograph a made-up 360° scene from known angles, with tilt, exposure differences and noise, and compare the stitched result with the scene itself. The guidance is tested by following it around a full circle and stitching the photos it asked for.
 
 ## Next steps
-- On-screen guidance from the gyroscope for even overlaps
 - Correction of lens distortion
 - Joining the two ends of a full circle

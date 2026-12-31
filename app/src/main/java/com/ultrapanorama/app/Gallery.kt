@@ -3,7 +3,9 @@ package com.ultrapanorama.app
 import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
@@ -60,6 +62,26 @@ class GalleryFrames(private val resolver: ContentResolver, private val uris: Lis
     }
 
     private fun open(index: Int) = resolver.openInputStream(uris[index]) ?: throw IOException("${index + 1}. kare bulunamadı")
+}
+
+/** Decodes a small upright copy of a photo, about [size] pixels wide, or null if that fails. */
+fun thumbnail(photo: ByteArray, isJpeg: Boolean, size: Int): Bitmap? {
+    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(photo, 0, photo.size, options)
+    options.inJustDecodeBounds = false
+    options.inSampleSize = 1
+    while (options.outWidth / (options.inSampleSize * 2) >= size) options.inSampleSize *= 2
+    val bitmap = BitmapFactory.decodeByteArray(photo, 0, photo.size, options) ?: return null
+    val degrees = if (!isJpeg) 0f else {
+        when (ExifInterface(photo.inputStream()).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+    }
+    if (degrees == 0f) return bitmap
+    return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, Matrix().apply { setRotate(degrees) }, true)
 }
 
 /** Saves a finished panorama as a JPEG in Pictures/UltraPanorama. */
