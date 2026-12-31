@@ -242,7 +242,7 @@ class MainActivity : Activity() {
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                 val sensor = cameraManager.getCameraCharacteristics(cameraId!!).get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
-                set(CaptureRequest.JPEG_ORIENTATION, sensor)
+                set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation(sensor, preview.display?.rotation ?: Surface.ROTATION_0))
             }
             session.capture(request.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
@@ -256,6 +256,17 @@ class MainActivity : Activity() {
             captureButton.isEnabled = true
             status.text = "Çekim başlatılamadı: ${e.message}"
         }
+    }
+
+    /** Clockwise rotation that makes a rear-camera photo upright in the same orientation as the preview. */
+    private fun jpegOrientation(sensorOrientation: Int, displayRotation: Int): Int {
+        val displayDegrees = when (displayRotation) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        return (sensorOrientation - displayDegrees + 360) % 360
     }
 
     private fun saveFrame(bytes: ByteArray) {
