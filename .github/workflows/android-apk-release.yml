@@ -22,8 +22,9 @@ jobs:
           cache: gradle
       - name: Install Android SDK
         run: |
-          sdkmanager --licenses < <(yes)
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          "$sdkmanager" --licenses < <(yes)
+          "$sdkmanager" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
       - name: Test and build APK
         run: ./gradlew --no-daemon testDebugUnitTest assembleDebug
       - name: Publish APK
