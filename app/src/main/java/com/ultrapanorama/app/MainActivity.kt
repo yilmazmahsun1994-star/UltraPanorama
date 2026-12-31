@@ -2,12 +2,17 @@ package com.ultrapanorama.app
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
+import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.hardware.camera2.*
 import android.media.ImageReader
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -20,15 +25,20 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowInsets
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import com.ultrapanorama.app.stitch.StitchException
+import com.ultrapanorama.app.stitch.Stitcher
+import org.opencv.android.OpenCVLoader
 import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.concurrent.thread
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -36,6 +46,8 @@ class MainActivity : Activity() {
     private lateinit var preview: AspectRatioSurfaceView
     private lateinit var status: TextView
     private lateinit var captureButton: Button
+    private lateinit var stitchButton: Button
+    private lateinit var resetButton: Button
     private lateinit var cameraManager: CameraManager
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
@@ -46,8 +58,17 @@ class MainActivity : Activity() {
     private var cameraId: String? = null
     private val saveThread = HandlerThread("FrameSaver").apply { start() }
     private val saveHandler = Handler(saveThread.looper)
-    private var frameCount = 0
     private var opening = false
+
+    // The panorama being taken. Used on the main thread only.
+    private val frames = mutableListOf<Uri>()
+    private var capturing = false
+    private var stitching = false
+    private var previewRequest: CaptureRequest.Builder? = null
+    private var exposureLocked = false
+
+    /** Focal length divided by the photo's longer side, or null if the camera does not tell. */
+    private var focalRatio: Double? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -56,6 +77,10 @@ class MainActivity : Activity() {
         buildUi()
         cameraManager = getSystemService(CAMERA_SERVICE) as CameraManager
         captureButton.setOnClickListener { captureFrame() }
+        stitchButton.setOnClickListener { stitchFrames() }
+        resetButton.setOnClickListener { startNewPanorama() }
+        savedInstanceState?.getStringArrayList(STATE_FRAMES)?.mapTo(frames) { Uri.parse(it) }
+        updateButtons()
         preview.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) { ensurePermissionAndOpen() }
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -64,6 +89,19 @@ class MainActivity : Activity() {
             }
             override fun surfaceDestroyed(holder: SurfaceHolder) { closeCamera() }
         })
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putStringArrayList(STATE_FRAMES, ArrayList(frames.map { it.toString() }))
+    }
+
+    private fun updateButtons() {
+        val idle = !capturing && !stitching
+        captureButton.isEnabled = idle && captureSession != null
+        stitchButton.isEnabled = idle && frames.size >= 2
+        resetButton.isEnabled = idle && frames.isNotEmpty()
+        stitchButton.text = if (frames.isEmpty()) "BİRLEŞTİR" else "BİRLEŞTİR (${frames.size})"
     }
 
     private fun buildUi() {
@@ -79,7 +117,7 @@ class MainActivity : Activity() {
             insets
         }
         val title = TextView(this).apply {
-            text = "ULTRA PANORAMA  •  KAMERA TESTİ"
+            text = "ULTRA PANORAMA"
             textSize = 18f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER_VERTICAL
@@ -96,13 +134,19 @@ class MainActivity : Activity() {
             addView(preview, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         }
         captureButton = Button(this).apply {
-            text = "TAM ÇÖZÜNÜRLÜKLÜ KARE ÇEK"
-            isEnabled = false
+            text = "KARE ÇEK"
+        }
+        stitchButton = Button(this)
+        resetButton = Button(this).apply { text = "YENİ" }
+        val buttons = LinearLayout(this).apply {
+            addView(resetButton, LinearLayout.LayoutParams(0, -1, 1f))
+            addView(captureButton, LinearLayout.LayoutParams(0, -1, 2f))
+            addView(stitchButton, LinearLayout.LayoutParams(0, -1, 2f))
         }
         root.addView(title, LinearLayout.LayoutParams(-1, -2))
         root.addView(status, LinearLayout.LayoutParams(-1, -2))
         root.addView(previewFrame, LinearLayout.LayoutParams(-1, 0, 1f))
-        root.addView(captureButton, LinearLayout.LayoutParams(-1, dp(56)))
+        root.addView(buttons, LinearLayout.LayoutParams(-1, dp(56)))
         setContentView(root)
     }
 
@@ -110,7 +154,9 @@ class MainActivity : Activity() {
 
     private fun ensurePermissionAndOpen() {
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.CAMERA), 10)
+            // Up to Android 9 the gallery also needs the storage permission.
+            val storage = if (Build.VERSION.SDK_INT <= 28) arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE) else emptyArray()
+            requestPermissions(arrayOf(Manifest.permission.CAMERA) + storage, 10)
         } else openCamera()
     }
 
@@ -132,6 +178,11 @@ class MainActivity : Activity() {
             val chars = cameraManager.getCameraCharacteristics(backId)
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                 ?: throw IllegalStateException("Kamera çözünürlük bilgisi alınamadı")
+
+            val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+            val sensor = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            focalRatio = if (focal == null || sensor == null) null
+                else (focal.toDouble() / maxOf(sensor.width, sensor.height)).takeIf { it in 0.3..5.0 }
 
             val formats = map.outputFormats.toSet()
             val candidates = mutableListOf<Pair<Int, Size>>()
@@ -171,11 +222,12 @@ class MainActivity : Activity() {
                         buffer.get(bytes)
                         saveFrame(bytes)
                     } catch (e: Exception) {
-                        runOnUiThread { status.text = "Kare kaydedilemedi: ${e.message}" }
+                        onFrameFailed("Kare kaydedilemedi: ${e.message}")
                     } finally { image.close() }
                 }, saveHandler)
             }
             status.text = "En yüksek desteklenen: ${size.width} × ${size.height} • ${if (chosenFormat == android.graphics.ImageFormat.HEIC) "HEIC" else "JPEG"}\nÖnizleme: ${streamSize.width} × ${streamSize.height}"
+            if (frames.isNotEmpty()) showFrameCount()
             cameraManager.openCamera(backId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
                     opening = false
@@ -216,12 +268,14 @@ class MainActivity : Activity() {
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
             }
+            previewRequest = request
+            exposureLocked = false
             device.createCaptureSession(listOf(previewSurface, readerSurface), object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
                     captureSession = session
                     try {
                         session.setRepeatingRequest(request.build(), null, null)
-                        runOnUiThread { captureButton.isEnabled = true }
+                        runOnUiThread { updateButtons() }
                     } catch (e: Exception) { runOnUiThread { status.text = "Önizleme hatası: ${e.message}" } }
                 }
                 override fun onConfigureFailed(session: CameraCaptureSession) {
@@ -235,27 +289,123 @@ class MainActivity : Activity() {
         val device = cameraDevice ?: return
         val session = captureSession ?: return
         val reader = imageReader ?: return
-        captureButton.isEnabled = false
+        capturing = true
+        updateButtons()
         try {
             val request = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(reader.surface)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                set(CaptureRequest.CONTROL_AE_LOCK, exposureLocked)
+                set(CaptureRequest.CONTROL_AWB_LOCK, exposureLocked)
                 val sensor = cameraManager.getCameraCharacteristics(cameraId!!).get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
                 set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation(sensor, preview.display?.rotation ?: Surface.ROTATION_0))
             }
             session.capture(request.build(), object : CameraCaptureSession.CaptureCallback() {
-                override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
-                    runOnUiThread { captureButton.isEnabled = true }
-                }
                 override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
-                    runOnUiThread { captureButton.isEnabled = true; status.text = "Çekim başarısız: ${failure.reason}" }
+                    onFrameFailed("Çekim başarısız: ${failure.reason}")
                 }
             }, null)
         } catch (e: Exception) {
-            captureButton.isEnabled = true
-            status.text = "Çekim başlatılamadı: ${e.message}"
+            onFrameFailed("Çekim başlatılamadı: ${e.message}")
         }
+    }
+
+    private fun onFrameFailed(message: String) = runOnUiThread {
+        capturing = false
+        status.text = message
+        updateButtons()
+    }
+
+    private fun onFrameSaved(uri: Uri) = runOnUiThread {
+        capturing = false
+        frames += uri
+        // Keep the brightness and colours of the first frame, so that the seams do not show.
+        lockExposure(true)
+        showFrameCount()
+        updateButtons()
+    }
+
+    private fun showFrameCount() {
+        status.text = "${frames.size} kare hazır • Olduğunuz yerde yana dönün; her karede öncekinin en az üçte biri görünsün.\nPozlama ilk kareye göre sabitlenir."
+    }
+
+    private fun lockExposure(lock: Boolean) {
+        val session = captureSession ?: return
+        val request = previewRequest ?: return
+        request.set(CaptureRequest.CONTROL_AE_LOCK, lock)
+        request.set(CaptureRequest.CONTROL_AWB_LOCK, lock)
+        try {
+            session.setRepeatingRequest(request.build(), null, null)
+            exposureLocked = lock
+        } catch (e: Exception) { status.text = "Önizleme hatası: ${e.message}" }
+    }
+
+    /** Forgets the current frames; the photos themselves stay in the gallery. */
+    private fun startNewPanorama() {
+        frames.clear()
+        lockExposure(false)
+        status.text = "Yeni panorama: ilk kareyi çekin.\nÖnceki kareler galeride duruyor."
+        updateButtons()
+    }
+
+    private fun stitchFrames() {
+        val source = GalleryFrames(contentResolver, frames.toList())
+        val memory = ActivityManager.MemoryInfo().also { (getSystemService(ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(it) }
+        // The panorama takes 3 bytes per pixel. Leave room for the frames in use and half of the rest for the system.
+        val maxPixels = ((memory.availMem - 600_000_000) / 2 / 3).coerceIn(12_000_000, 150_000_000)
+        val hint = focalRatio
+        stitching = true
+        updateButtons()
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        thread(name = "Stitcher") {
+            val started = System.nanoTime()
+            var uri: Uri? = null
+            val message = try {
+                if (!OpenCVLoader.initLocal()) throw StitchException("Görüntü işleme kütüphanesi bu telefonda çalışmıyor.")
+                val result = Stitcher(source, hint, maxPixels) { percent, stage ->
+                    runOnUiThread { status.text = "%$percent • $stage" }
+                }.stitch()
+                try {
+                    runOnUiThread { status.text = "%95 • Kaydediliyor" }
+                    uri = savePanorama(this, result.image)
+                    val skipped = if (result.skipped.isEmpty()) "" else
+                        "\nYerleştirilemeyen kareler: ${result.skipped.joinToString { "${it + 1}" }} (ortak alan yetersiz)"
+                    "${result.image.cols()} × ${result.image.rows()} (%.1f MP) • %.0f° • %.0f sn".format(
+                        result.image.total() / 1e6, result.fieldOfViewDegrees, (System.nanoTime() - started) / 1e9
+                    ) + "\nPictures/UltraPanorama" + skipped
+                } finally {
+                    result.image.release()
+                }
+            } catch (e: StitchException) {
+                e.message!!
+            } catch (e: OutOfMemoryError) {
+                "Bellek yetmedi. Diğer uygulamaları kapatıp yeniden deneyin."
+            } catch (e: Exception) {
+                "Birleştirilemedi: ${e.message}"
+            }
+            runOnUiThread { onStitched(uri, message) }
+        }
+    }
+
+    private fun onStitched(uri: Uri?, message: String) {
+        stitching = false
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        status.text = message
+        updateButtons()
+        if (uri == null || isFinishing || isDestroyed) return
+        AlertDialog.Builder(this)
+            .setTitle("Panorama hazır")
+            .setMessage(message)
+            .setNegativeButton("Kapat", null)
+            .setPositiveButton("Aç") { _, _ ->
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "image/jpeg").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                } catch (_: ActivityNotFoundException) {
+                    Toast.makeText(this, "Görüntüleyecek uygulama bulunamadı.", Toast.LENGTH_LONG).show()
+                }
+            }
+            .show()
     }
 
     /** Clockwise rotation that makes a rear-camera photo upright in the same orientation as the preview. */
@@ -273,30 +423,29 @@ class MainActivity : Activity() {
         val now = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
         val ext = if (chosenFormat == android.graphics.ImageFormat.HEIC) "heic" else "jpg"
         val mime = if (ext == "heic") "image/heic" else "image/jpeg"
-        val name = "UP_${now}_%02d.%s".format(Locale.US, frameCount + 1, ext)
+        val name = "UP_$now.$ext"
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, name)
             put(MediaStore.Images.Media.MIME_TYPE, mime)
             if (Build.VERSION.SDK_INT >= 29) put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/UltraPanorama/Frames")
         }
         val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-        if (uri != null) {
-            contentResolver.openOutputStream(uri)?.use { out: OutputStream -> out.write(bytes) }
-            frameCount++
-            runOnUiThread {
-                status.text = "${chosenSize?.width} × ${chosenSize?.height} • $ext\nKaydedilen kare: $frameCount • Pictures/UltraPanorama/Frames"
-            }
-        } else runOnUiThread { status.text = "Galeriye kayıt yapılamadı." }
+        if (uri == null) return onFrameFailed("Galeriye kayıt yapılamadı.")
+        val stream = contentResolver.openOutputStream(uri) ?: return onFrameFailed("Galeriye kayıt yapılamadı.")
+        stream.use { out: OutputStream -> out.write(bytes) }
+        onFrameSaved(uri)
     }
 
     private fun closeCamera() {
-        captureButton.isEnabled = false
         try { captureSession?.close() } catch (_: Exception) { }
         captureSession = null
         try { cameraDevice?.close() } catch (_: Exception) { }
         cameraDevice = null
         try { imageReader?.close() } catch (_: Exception) { }
         imageReader = null
+        previewRequest = null
+        capturing = false
+        updateButtons()
     }
 
     override fun onDestroy() {
@@ -304,6 +453,8 @@ class MainActivity : Activity() {
         saveThread.quitSafely()
         super.onDestroy()
     }
+
+    private companion object { const val STATE_FRAMES = "frames" }
 }
 
 /** SurfaceView that fills as much of its parent as it can without distorting the camera image. */
