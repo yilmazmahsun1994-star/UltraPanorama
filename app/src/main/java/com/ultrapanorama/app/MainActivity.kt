@@ -549,7 +549,7 @@ class MainActivity : Activity() {
 
     private fun cameraCalibration(chars: CameraCharacteristics, photo: Size, orientation: Int): LensCalibration? {
         if (Build.VERSION.SDK_INT < 28) return null
-        val modes = chars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES).orEmpty()
+        val modes = chars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES) ?: return null
         if (CaptureRequest.DISTORTION_CORRECTION_MODE_OFF !in modes) return null
         val intrinsics = chars.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION) ?: return null
         val distortion = chars.get(CameraCharacteristics.LENS_DISTORTION) ?: return null
