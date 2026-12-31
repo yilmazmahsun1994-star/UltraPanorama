@@ -11,8 +11,8 @@ android {
         applicationId = "com.ultrapanorama.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.3-guidance"
+        versionCode = 4
+        versionName = "0.4-auto"
         // OpenCV adds about 20 MB per processor type; every current phone is arm64.
         ndk { abiFilters += "arm64-v8a" }
     }

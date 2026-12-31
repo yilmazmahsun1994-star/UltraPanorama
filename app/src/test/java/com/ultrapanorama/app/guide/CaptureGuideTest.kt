@@ -34,14 +34,18 @@ class CaptureGuideTest {
         return FloatArray(9) { i -> listOf(x[i / 3], y[i / 3], -forward[i / 3])[i % 3].toFloat() }
     }
 
-    private fun CaptureGuide.look(yaw: Double, pitch: Double = 0.0, roll: Double = 0.0) = update(matrix(yaw, pitch, roll), 1)
+    private var clock = 0.0
+    private fun CaptureGuide.look(yaw: Double, pitch: Double = 0.0, roll: Double = 0.0) {
+        clock += 0.02
+        update(matrix(yaw, pitch, roll), 1, clock)
+    }
     private fun CaptureGuide.shoot() = addFrame(pose!!)
 
     @Test
     fun readsAPhoneHeldSidewaysFacingNorth() {
         // Worked out by hand: the device's right edge points to the sky, its top to the west, its screen to the south.
         val guide = CaptureGuide()
-        guide.update(floatArrayOf(0f, -1f, 0f, 0f, 0f, -1f, 1f, 0f, 0f), 1)
+        guide.update(floatArrayOf(0f, -1f, 0f, 0f, 0f, -1f, 1f, 0f, 0f), 1, 0.0)
         assertEquals(0.0, guide.pose!!.yaw, 1e-6)
         assertEquals(0.0, guide.pose!!.pitch, 1e-6)
         assertEquals(0.0, guide.pose!!.roll, 1e-6)
@@ -51,7 +55,7 @@ class CaptureGuideTest {
     fun readsTheSameDirectionInEveryDisplayRotation() {
         for (turns in 0..3) {
             val guide = CaptureGuide()
-            guide.update(matrix(40.0, 12.0, 7.0, turns), turns)
+            guide.update(matrix(40.0, 12.0, 7.0, turns), turns, 0.0)
             assertEquals(40.0, guide.pose!!.yaw, 1e-3)
             assertEquals(12.0, guide.pose!!.pitch, 1e-3)
             assertEquals(7.0, guide.pose!!.roll, 1e-3)
@@ -130,6 +134,33 @@ class CaptureGuideTest {
         assertEquals(Status.TURN, guide.status)
         guide.look(guide.step - 4)
         assertEquals(Status.TURN, guide.status)
+    }
+
+    @Test
+    fun isReadyOnlyAfterAStillMomentOnTheTarget() {
+        val guide = CaptureGuide()
+        repeat(100) { guide.look(0.0) }
+        assertTrue("the first frame is up to the user", !guide.readyToShoot)
+        guide.shoot()
+        // Sweeping across the target at 30 degrees per second must not trigger.
+        var yaw = 0.0
+        while (yaw < guide.step + 6) {
+            yaw += 0.6
+            guide.look(yaw)
+            assertEquals(0.0, guide.holdProgress, 0.0)
+        }
+        // Holding still beside the target must not trigger either.
+        repeat(100) { guide.look(guide.step + 8) }
+        assertTrue(!guide.readyToShoot)
+        // On the target, a hand that trembles a little is still enough.
+        var readings = 0
+        while (!guide.readyToShoot) {
+            assertTrue("never ready", readings++ < 60)
+            guide.look(guide.step + 0.1 * sin(clock * 25))
+        }
+        assertTrue("ready after ${readings * 0.02} s", readings * 0.02 in 0.4..0.8)
+        guide.shoot()
+        assertTrue("one photo per target", !guide.readyToShoot)
     }
 
     /** Follows the guide around the full circle, across north, and stitches the photos it asked for. */

@@ -11,6 +11,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Where the rear camera points, in degrees. [yaw] grows when turning right and is not wrapped, so a full turn adds 360.
@@ -45,6 +46,23 @@ class CaptureGuide {
     var hint = ""
         private set
 
+    /** Whether frames are taken by themselves; only changes the wording. */
+    var autoCapture = false
+
+    /** Whether this panorama has frames from before the sensor was last off, which the guide knows nothing about. */
+    var hasEarlierFrames = false
+
+    /** How much of the required moment of stillness on the target has passed, from 0 to 1. */
+    var holdProgress = 0.0
+        private set
+
+    /** The camera has been on the target and still for long enough to take a sharp photo. */
+    val readyToShoot get() = holdProgress >= 1
+
+    private class Sample(val time: Double, val pose: Pose)
+
+    private val samples = ArrayDeque<Sample>()
+    private var steadySince: Double? = null
     private val yaws = mutableListOf<Double>()
     private var firstPitch = 0.0
 
@@ -60,9 +78,9 @@ class CaptureGuide {
 
     /**
      * Takes a new sensor reading. [r] is Android's rotation matrix (row-major, from device to world axes) and
-     * [quarterTurns] is the display rotation, Surface.ROTATION_0 to ROTATION_270.
+     * [quarterTurns] is the display rotation, Surface.ROTATION_0 to ROTATION_270. [time] is in seconds.
      */
-    fun update(r: FloatArray, quarterTurns: Int) {
+    fun update(r: FloatArray, quarterTurns: Int, time: Double) {
         fun column(c: Int, sign: Int) = DoubleArray(3) { sign * r[3 * it + c].toDouble() }
         val right: DoubleArray
         val up: DoubleArray
@@ -75,30 +93,56 @@ class CaptureGuide {
         val forward = column(2, -1) // The rear camera looks away from the screen.
         val heading = Math.toDegrees(atan2(forward[0], forward[1]))
         val previous = pose?.yaw ?: heading
-        pose = Pose(
+        val now = Pose(
             previous + wrap(heading - previous),
             Math.toDegrees(asin(forward[2].coerceIn(-1.0, 1.0))),
             Math.toDegrees(atan2(-right[2], up[2])),
             right, up, forward
         )
+        pose = now
         evaluate()
+        val still = turnRate(now, time) < MAX_TURN_RATE
+        val since = if (still && status == Status.ALIGNED) steadySince ?: time else null
+        steadySince = since
+        holdProgress = if (since == null) 0.0 else ((time - since) / HOLD_TIME).coerceIn(0.0, 1.0)
     }
+
+    /** How fast the phone turns, in degrees per second, measured over a short window to even out sensor noise. */
+    private fun turnRate(now: Pose, time: Double): Double {
+        samples += Sample(time, now)
+        while (samples.size > 2 && samples[1].time <= time - RATE_WINDOW) samples.removeFirst()
+        val old = samples.first()
+        if (time - old.time < RATE_WINDOW / 2) return Double.MAX_VALUE
+        // For small turns the distance between unit vectors is the angle in radians.
+        val turn = max(distance(old.pose.forward, now.forward), distance(old.pose.right, now.right))
+        return Math.toDegrees(turn) / (time - old.time)
+    }
+
+    private fun distance(a: DoubleArray, b: DoubleArray) = sqrt((0 until 3).sumOf { (a[it] - b[it]) * (a[it] - b[it]) })
 
     fun addFrame(at: Pose) {
         if (yaws.isEmpty()) firstPitch = at.pitch
         yaws += at.yaw
+        restartHold()
         evaluate()
     }
 
     /** Forgets the frames but keeps following the phone. */
     fun clearFrames() {
         yaws.clear()
+        restartHold()
         evaluate()
+    }
+
+    private fun restartHold() {
+        steadySince = null
+        holdProgress = 0.0
     }
 
     /** Forgets everything. Needed after the sensor was off, because its zero direction may have changed. */
     fun reset() {
         pose = null
+        samples.clear()
         clearFrames()
     }
 
@@ -167,7 +211,7 @@ class CaptureGuide {
             return
         }
         if (yaws.isEmpty()) {
-            set(Status.START, "İlk kareyi çekin")
+            set(Status.START, if (hasEarlierFrames) "Son kareyle örtüşecek şekilde çekin" else "İlk kareyi çekin")
             return
         }
         val target = targets().firstOrNull()
@@ -188,7 +232,7 @@ class CaptureGuide {
             abs(turn) > tolerance -> set(Status.TURN, "$side dönün: ${abs(turn).roundToInt()}°")
             abs(tilt) > tolerance -> set(Status.TURN, if (tilt > 0) "Biraz yukarı kaldırın" else "Biraz aşağı indirin")
             abs(p.roll) > MAX_ROLL -> set(Status.LEVEL, "Telefonu ufka paralel tutun")
-            else -> set(Status.ALIGNED, "Şimdi çekin")
+            else -> set(Status.ALIGNED, if (autoCapture) "Sabit tutun" else "Şimdi çekin")
         }
     }
 
@@ -213,5 +257,8 @@ class CaptureGuide {
         private const val LEAVE_TOLERANCE = 4.5
         private const val MAX_PITCH = 60.0
         private const val MIN_STRIP = 200.0
+        private const val RATE_WINDOW = 0.15
+        private const val MAX_TURN_RATE = 4.0 // Blurs a 1/60 s exposure by about 3 pixels at 12 megapixels.
+        private const val HOLD_TIME = 0.4
     }
 }

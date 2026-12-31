@@ -44,6 +44,14 @@ class GuideView(context: Context, private val guide: CaptureGuide, private val p
     private val thumbnails = mutableListOf<Thumbnail>()
     private var wasAligned = false
 
+    /** While a photo is being exposed, the user is asked to keep still. */
+    var exposing = false
+        set(value) {
+            if (field && !value) performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            field = value
+            invalidate()
+        }
+
     fun addFrame(yaw: Double, image: Bitmap?) {
         thumbnails += Thumbnail(yaw, image)
         refresh()
@@ -67,7 +75,7 @@ class GuideView(context: Context, private val guide: CaptureGuide, private val p
         val pose = guide.pose ?: return
         area.set(preview.left.toFloat(), preview.top.toFloat(), preview.right.toFloat(), preview.bottom.toFloat())
         val margin = 8 * density
-        strip.set(area.left, area.bottom - margin - 0.2f * area.height(), area.right, area.bottom - margin)
+        strip.set(area.left, area.bottom - margin - 0.2f * minOf(area.width(), area.height()), area.right, area.bottom - margin)
         canvas.save()
         canvas.clipRect(area)
         canvas.save()
@@ -130,6 +138,13 @@ class GuideView(context: Context, private val guide: CaptureGuide, private val p
             else -> Color.WHITE
         }
         canvas.drawCircle(x, y, radius, line)
+        if (guide.autoCapture && guide.holdProgress > 0) {
+            // Fills up while the phone is held still.
+            line.color = Color.WHITE
+            line.strokeWidth = 5 * density
+            box.set(x - 1.4f * radius, y - 1.4f * radius, x + 1.4f * radius, y + 1.4f * radius)
+            canvas.drawArc(box, -90f, (360 * guide.holdProgress).toFloat(), false, line)
+        }
     }
 
     private fun drawStrip(canvas: Canvas, pose: Pose) {
@@ -206,16 +221,17 @@ class GuideView(context: Context, private val guide: CaptureGuide, private val p
     }
 
     private fun drawHint(canvas: Canvas) {
-        if (guide.hint.isEmpty()) return
+        val text = if (exposing) "Kıpırdatmayın, çekiliyor" else guide.hint
+        if (text.isEmpty()) return
         label.textAlign = Paint.Align.CENTER
         label.textSize = sp(15f)
         label.clearShadowLayer()
-        val half = label.measureText(guide.hint) / 2 + 12 * density
+        val half = label.measureText(text) / 2 + 12 * density
         val top = area.top + 10 * density
         box.set(area.centerX() - half, top, area.centerX() + half, top + label.textSize + 14 * density)
         fill.color = Color.argb(150, 60, 60, 60)
         canvas.drawRoundRect(box, 6 * density, 6 * density, fill)
-        canvas.drawText(guide.hint, box.centerX(), box.centerY() - (label.ascent() + label.descent()) / 2, label)
+        canvas.drawText(text, box.centerX(), box.centerY() - (label.ascent() + label.descent()) / 2, label)
     }
 
     private fun sp(size: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, size, resources.displayMetrics)

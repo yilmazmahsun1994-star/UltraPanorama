@@ -6,8 +6,8 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 
-/** Reports the phone's orientation as a rotation matrix from device to world axes, on the main thread. */
-class OrientationSensor(context: Context, private val onChange: (FloatArray) -> Unit) : SensorEventListener {
+/** Reports the phone's orientation, as a rotation matrix from device to world axes, and the time in seconds, on the main thread. */
+class OrientationSensor(context: Context, private val onChange: (rotation: FloatArray, time: Double) -> Unit) : SensorEventListener {
     private val manager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
 
     // The "game" sensor combines gyroscope and accelerometer but not the compass, which jumps near metal.
@@ -24,7 +24,7 @@ class OrientationSensor(context: Context, private val onChange: (FloatArray) -> 
     override fun onSensorChanged(event: SensorEvent) {
         // Some phones append an accuracy value that older Android versions refuse.
         SensorManager.getRotationMatrixFromVector(matrix, event.values.copyOf(minOf(4, event.values.size)))
-        onChange(matrix)
+        onChange(matrix, event.timestamp / 1e9)
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit

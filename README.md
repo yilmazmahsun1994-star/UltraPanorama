@@ -3,10 +3,12 @@
 Takes full-resolution photos while you turn on the spot and joins them into one panorama, entirely on the phone. The app has no internet permission.
 
 ## Using it
-1. Hold the phone sideways and tap **KARE ÇEK**.
-2. Turn left or right until the yellow dot, where the level and plumb lines cross, sits in the ring. When everything turns green, tap again. Repeat as far as you like, up to a full circle.
+1. Hold the phone upright for a taller panorama, or sideways to need fewer photos, and tap **KARE ÇEK**. The app then stays that way up until the next panorama.
+2. Turn left or right until the yellow dot, where the level and plumb lines cross, sits in the ring, and hold still. When everything is green and the white ring has filled up, the photo is taken by itself. Repeat as far as you like, up to a full circle.
 3. Tap **BİRLEŞTİR**. The panorama is saved to `Pictures/UltraPanorama`, the single photos to `Pictures/UltraPanorama/Frames`.
 4. **YENİ** starts another panorama. The photos already taken stay in the gallery.
+
+Switch off **Otomatik çekim** to take every photo with the button instead.
 
 ### On-screen guidance
 | Element | Meaning |
@@ -14,6 +16,7 @@ Takes full-resolution photos while you turn on the spot and joins them into one 
 | Hint at the top | What to do next, such as *Sağa dönün: 13°* |
 | Level and plumb lines | Fixed to the scene. They cross at the centre of the next photo, half a picture further on and at the height of the first. |
 | Strip at the bottom | Photos taken so far, at their true angles. The arrow shows where the camera points; it leaves the line if the phone is too high or too low. |
+| White ring filling up | The phone is on target and still; the photo follows after 0.4 seconds |
 | Red | Turned too far: less than a third of the last photo is still in view |
 
 Leaving the app restarts the guidance from the next photo, because the motion sensor may lose its zero direction. Phones without a gyroscope work without guidance; keep at least a third of the previous photo in view.
@@ -25,6 +28,7 @@ Turn around the phone rather than around yourself where you can: nearby objects 
 |---|---|
 | Capture | Camera2, largest size offered across HEIC and JPEG (HEIC only if equally large). Exposure and white balance lock after the first photo. |
 | Guidance | Android's game rotation vector (gyroscope and accelerometer, no compass) and the lens's field of view |
+| Automatic capture | Within 3° of the target, turning slower than 4° per second for 0.4 seconds. The first photo is always taken by hand. |
 | Matching | SIFT features, every photo against every other, so the order does not matter |
 | Alignment | Rotation-only camera model: RANSAC per pair, then a joint refinement of all angles and the focal length |
 | Horizon | Levelled from the way the camera turned |

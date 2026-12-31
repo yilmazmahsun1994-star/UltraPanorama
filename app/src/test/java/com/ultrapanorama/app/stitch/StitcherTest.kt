@@ -64,6 +64,19 @@ class StitcherTest {
         assertMatchesScene("tilted", scene, result.image, 8.0, 27.0)
     }
 
+    @Test
+    fun joinsUprightPhotos() {
+        val scene = SyntheticScene(focalRatio * width, 10)
+        val shots = listOf(Shot(-39.0, 2.0, 0.8), Shot(-13.0, 3.5, -0.9), Shot(13.0, 2.5, 0.4), Shot(40.0, 3.0, 0.9))
+        // Width and height change places; the hint still refers to the longer side.
+        val photos = shots.mapIndexed { i, shot -> scene.photograph(shot, height, width, focalRatio * width / height, i + 1) }
+        val result = Stitcher(PhotoList(photos), focalRatio, Long.MAX_VALUE).stitch()
+        assertEquals(emptyList<Int>(), result.skipped)
+        assertTrue("upright photos give a taller panorama, was ${result.image.rows()}", result.image.rows() > 1250)
+        // The photos fit each other to a fraction of a pixel; their tilt leaves the horizon a fifth of a degree off.
+        assertMatchesScene("upright", scene, result.image, 8.0, 27.0)
+    }
+
     /** The app tells people that a third of the previous photo is enough. */
     @Test
     fun joinsFramesThatShareOnlyAThird() {
